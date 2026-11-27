@@ -29,6 +29,7 @@ services:
       LASTFM_RETRIES: "3"
       LASTFM_RETRY_DELAY: "30"
       LASTFM_REQUEST_DELAY: "5"
+      LASTFM_BACKUP_MULTIPLIER: "2"
       # Exact manual values (optional, override the above):
       # PLAYLIST_PAUSE: "45"            # fixed pause between playlists
       # LASTFM_RETRY_DELAYS: "60,120,180"  # exact wait after each failed attempt

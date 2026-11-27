@@ -48,10 +48,13 @@ When the cron schedule re-runs, it deletes all of the downloaded tracks (and nev
 | `LASTFM_RETRIES` | `3` | Attempts per LastFM request. |
 | `LASTFM_RETRY_DELAY` | `30` | Base delay (s) between retries; grows linearly with jitter. |
 | `LASTFM_REQUEST_DELAY` | `5` | Delay (s) between repeated LastFM station queries. |
+| `LASTFM_BACKUP_MULTIPLIER` | `2` | How many times more tracks than needed to fetch as backups (upstream used 3). Fewer requests to LastFM. |
 | `PLAYLIST_PAUSE` | unset | Exact pause (s) between playlists. If set, overrides `PLAYLIST_PAUSE_MIN/MAX`. `0` disables the pause. |
 | `LASTFM_RETRY_DELAYS` | unset | Comma-separated exact waits (s) after each failed LastFM attempt, e.g. `60,120,180`. The last value repeats if there are more attempts. Overrides `LASTFM_RETRY_DELAY`. |
 | `KEEP_OLD_TRACKS` | `false` | If `true`, downloaded files and old playlist entries are not deleted. Tracks leaving a playlist are appended to the archive playlist, and the playlist itself is overwritten with the new tracks. |
 | `OLD_PLAYLIST_NAME` | `recommend-old` | Name of the shared archive playlist. |
+
+On a LastFM rate limit (HTTP 406/429) the tool does not retry: it uses the tracks collected so far and skips all remaining LastFM playlists until the next run. ListenBrainz playlists are unaffected.
 
 # Installation
 1. Download `docker-compose.yml` from this repo

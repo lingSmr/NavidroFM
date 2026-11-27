@@ -128,6 +128,10 @@ class NavidroFM:
         self.lastfm_retries = max(get_int_env('LASTFM_RETRIES', '3'), 1)
         self.lastfm_retry_delay = get_int_env('LASTFM_RETRY_DELAY', '30')
         self.lastfm_request_delay = get_int_env('LASTFM_REQUEST_DELAY', '5')
+        # How many times more tracks to fetch than needed, as backups (upstream default was 3)
+        self.lastfm_backup_multiplier = max(get_int_env('LASTFM_BACKUP_MULTIPLIER', '2'), 1)
+        # Set to True once LastFM answers 406/429; all further LastFM requests in this run are skipped
+        self.lastfm_rate_limited = False
         # Exact manual values (override the random / backoff behaviour when set)
         pause_fixed = os.getenv('PLAYLIST_PAUSE', '').strip()
         self.playlist_pause_fixed = int(pause_fixed) if pause_fixed else None
@@ -421,6 +425,9 @@ class NavidroFM:
 
     def _get_lastfm_json(self, url: str, retries: Optional[int] = None) -> Optional[Dict]:
         """GET a LastFM station URL, retrying on 5xx / empty / non-JSON responses"""
+        if self.lastfm_rate_limited:
+            return None
+
         retries = retries or self.lastfm_retries
         session = requests.Session()
         session.headers.update(self.LASTFM_HEADERS)
@@ -429,6 +436,13 @@ class NavidroFM:
             try:
                 response = session.get(url, timeout=30)
                 body = response.text.strip()
+
+                if response.status_code in (406, 429) or 'Rate Limited' in body[:500]:
+                    # Retrying only extends the block, so stop and skip LastFM until the next run
+                    log(f"  LastFM rate limit hit (status={response.status_code}): not retrying, "
+                        f"skipping remaining LastFM requests in this run")
+                    self.lastfm_rate_limited = True
+                    return None
 
                 if response.status_code == 200 and body:
                     try:
@@ -456,7 +470,7 @@ class NavidroFM:
 
     def fetch_lastfm_tracks(self, url: str, num_tracks: int) -> List[Dict]:
         """Fetch tracks from LastFM JSON endpoint with backup songs"""
-        backup_multiplier = 3
+        backup_multiplier = self.lastfm_backup_multiplier
         fetch_count = num_tracks * backup_multiplier
         
         log(f"Fetching {fetch_count} tracks from LastFM (need {num_tracks}, extras as backup)")
@@ -508,6 +522,8 @@ class NavidroFM:
                 log(f"  Error fetching LastFM data: {e}")
                 break
         
+        if self.lastfm_rate_limited:
+            log(f"LastFM rate limit reached: using the {len(all_tracks)} tracks collected so far")
         log(f"Collected {len(all_tracks)} tracks ({num_tracks} + backups)")
         return all_tracks
     
@@ -1147,6 +1163,10 @@ class NavidroFM:
             log(f"Playlist {playlist_type} is disabled, skipping")
             return
 
+        if playlist_type in self.playlists and self.lastfm_rate_limited:
+            log(f"Skipping {config['name']}: LastFM rate limit hit earlier in this run")
+            return
+
         log(f"\n{'='*60}")
         log(f"Syncing {config['name']}")
         log(f"{'='*60}")
@@ -1341,10 +1361,15 @@ def main():
                 cfg = syncer.get_playlist_config(ptype)
                 if cfg and cfg['enabled']:
                     enabled.append(ptype)
-            for i, ptype in enumerate(enabled):
-                if i > 0:
+            ran_any = False
+            for ptype in enabled:
+                if syncer.lastfm_rate_limited and ptype in syncer.playlists:
+                    log(f"Skipping {ptype}: LastFM rate limit hit earlier in this run")
+                    continue
+                if ran_any:
                     syncer.pause_between_playlists()
                 syncer.sync_playlist(ptype)
+                ran_any = True
         else:
             syncer.sync_playlist(playlist_type)
         
