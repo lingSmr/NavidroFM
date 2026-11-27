@@ -9,6 +9,7 @@ import hashlib
 import re
 import secrets
 import fcntl
+import random
 from pathlib import Path
 from typing import List, Dict, Optional
 from ytmusicapi import YTMusic
@@ -120,6 +121,29 @@ class NavidroFM:
         
         self.music_dir = Path('/music/navidrofm')
         self.cookie_file = Path('/app/cookies/cookies.txt')
+
+        # Pacing / retry settings (seconds)
+        self.playlist_pause_min = get_int_env('PLAYLIST_PAUSE_MIN', '30')
+        self.playlist_pause_max = max(get_int_env('PLAYLIST_PAUSE_MAX', '60'), self.playlist_pause_min)
+        self.lastfm_retries = max(get_int_env('LASTFM_RETRIES', '3'), 1)
+        self.lastfm_retry_delay = get_int_env('LASTFM_RETRY_DELAY', '30')
+        self.lastfm_request_delay = get_int_env('LASTFM_REQUEST_DELAY', '5')
+        # Exact manual values (override the random / backoff behaviour when set)
+        pause_fixed = os.getenv('PLAYLIST_PAUSE', '').strip()
+        self.playlist_pause_fixed = int(pause_fixed) if pause_fixed else None
+        delays = os.getenv('LASTFM_RETRY_DELAYS', '').strip()
+        try:
+            self.lastfm_retry_delays = [int(x) for x in delays.split(',') if x.strip()]
+        except ValueError:
+            log(f"Warning: invalid LASTFM_RETRY_DELAYS '{delays}', ignoring")
+            self.lastfm_retry_delays = []
+
+        # Keep previous tracks instead of deleting them: old tracks of the
+        # playlist go to a shared archive playlist, the playlist itself is overwritten.
+        self.keep_old = os.getenv('KEEP_OLD_TRACKS', 'false').lower() == 'true'
+        self.old_playlist_name = os.getenv('OLD_PLAYLIST_NAME', '').strip() or 'recommend-old'
+        if self.keep_old:
+            log(f"KEEP_OLD_TRACKS enabled: old tracks are kept and archived to '{self.old_playlist_name}'")
 
         # Load artist blocklist from /app/blocklist.json.
         self.artist_blocklist: set = set()
@@ -395,8 +419,9 @@ class NavidroFM:
         'Referer': 'https://www.last.fm/',
     }
 
-    def _get_lastfm_json(self, url: str, retries: int = 4) -> Optional[Dict]:
+    def _get_lastfm_json(self, url: str, retries: Optional[int] = None) -> Optional[Dict]:
         """GET a LastFM station URL, retrying on 5xx / empty / non-JSON responses"""
+        retries = retries or self.lastfm_retries
         session = requests.Session()
         session.headers.update(self.LASTFM_HEADERS)
 
@@ -417,7 +442,15 @@ class NavidroFM:
             except requests.exceptions.RequestException as e:
                 log(f"  LastFM attempt {attempt}/{retries}: request error: {e}")
 
-            time.sleep(2 * attempt)  # simple backoff
+            if attempt < retries:
+                if self.lastfm_retry_delays:
+                    # manual list: wait exactly N seconds after attempt N (last value repeats)
+                    delay = self.lastfm_retry_delays[min(attempt, len(self.lastfm_retry_delays)) - 1]
+                else:
+                    # linear backoff with jitter, so retries are spaced out
+                    delay = self.lastfm_retry_delay * attempt + random.uniform(0, self.lastfm_retry_delay / 2)
+                log(f"  Waiting {delay:.0f}s before next LastFM attempt...")
+                time.sleep(delay)
 
         return None
 
@@ -469,7 +502,7 @@ class NavidroFM:
                     break
                 
                 if len(all_tracks) < fetch_count:
-                    time.sleep(1)
+                    time.sleep(self.lastfm_request_delay)
                     
             except Exception as e:
                 log(f"  Error fetching LastFM data: {e}")
@@ -1031,6 +1064,56 @@ class NavidroFM:
             traceback.print_exc()
             return []
     
+    def _get_playlist_song_ids(self, playlist_id: str) -> List[str]:
+        """Return song IDs currently in a Navidrome playlist"""
+        response = self._make_request('getPlaylist', {'id': playlist_id})
+        entries = response.get('subsonic-response', {}).get('playlist', {}).get('entry', [])
+        if isinstance(entries, dict):
+            entries = [entries]
+        return [e['id'] for e in entries if e.get('id')]
+
+    def archive_old_tracks(self, playlist_id: str, new_song_ids: List[str]) -> bool:
+        """Append the playlist's current tracks (that are not staying) to the archive playlist.
+        Returns False if archiving failed, so the caller can avoid overwriting."""
+        try:
+            new_set = set(new_song_ids)
+            old_ids = [s for s in self._get_playlist_song_ids(playlist_id) if s not in new_set]
+            if not old_ids:
+                log("No old tracks to archive")
+                return True
+
+            archive_id = self.get_navidrome_playlist_id(self.old_playlist_name)
+            if not archive_id:
+                log(f"Could not get/create '{self.old_playlist_name}' playlist")
+                return False
+
+            already = set(self._get_playlist_song_ids(archive_id))
+            to_add = [s for s in dict.fromkeys(old_ids) if s not in already]
+            if to_add:
+                self._make_request('updatePlaylist', {
+                    'playlistId': archive_id,
+                    'songIdToAdd': to_add
+                })
+            log(f"Archived {len(to_add)} old tracks to '{self.old_playlist_name}' "
+                f"({len(old_ids) - len(to_add)} already there)")
+            return True
+        except Exception as e:
+            log(f"Error archiving old tracks: {e}")
+            return False
+
+    def pause_between_playlists(self):
+        """Random pause between playlist syncs to avoid hammering LastFM/YouTube"""
+        if self.playlist_pause_fixed is not None:
+            wait = self.playlist_pause_fixed
+        elif self.playlist_pause_max <= 0:
+            return
+        else:
+            wait = random.uniform(self.playlist_pause_min, self.playlist_pause_max)
+        if wait <= 0:
+            return
+        log(f"Pausing {wait:.0f}s before next playlist...")
+        time.sleep(wait)
+
     def update_playlist(self, playlist_id: str, song_ids: List[str]):
         """Update playlist with songs"""
         try:
@@ -1117,6 +1200,8 @@ class NavidroFM:
             
             if self.local_only:
                 log(f"LOCAL_ONLY skipping download directory setup")
+            elif playlist_dir.exists() and self.keep_old:
+                log(f"\nKEEP_OLD_TRACKS: not deleting old songs in {playlist_dir}")
             elif playlist_dir.exists():
                 log(f"\nClearing old songs in {playlist_dir}")
                 file_count = 0
@@ -1202,6 +1287,13 @@ class NavidroFM:
                 song_ids.extend(new_song_ids)
         
         log("")
+        if self.keep_old and playlist_type != 'library':
+            if not song_ids:
+                log("KEEP_OLD_TRACKS: no new tracks, leaving playlist unchanged")
+                return
+            if not self.archive_old_tracks(playlist_id, song_ids):
+                log("KEEP_OLD_TRACKS: archiving failed, playlist left unchanged (files are kept)")
+                return
         self.update_playlist(playlist_id, song_ids)
         log(f"\n{'='*60}")
         log(f"Completed syncing {config['name']}")
@@ -1243,9 +1335,15 @@ def main():
         syncer = NavidroFM()
         
         if playlist_type == 'all':
-            for ptype in ['recommended', 'mix', 'library'] + syncer.tag_playlist_keys:
-                syncer.sync_playlist(ptype)
-            for ptype in ['exploration', 'jams']:
+            order = ['recommended', 'mix', 'library'] + syncer.tag_playlist_keys + ['exploration', 'jams']
+            enabled = []
+            for ptype in order:
+                cfg = syncer.get_playlist_config(ptype)
+                if cfg and cfg['enabled']:
+                    enabled.append(ptype)
+            for i, ptype in enumerate(enabled):
+                if i > 0:
+                    syncer.pause_between_playlists()
                 syncer.sync_playlist(ptype)
         else:
             syncer.sync_playlist(playlist_type)

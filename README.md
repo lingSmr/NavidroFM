@@ -40,6 +40,19 @@ After querying enough songs (plus backups in case a download or search fails) to
 
 When the cron schedule re-runs, it deletes all of the downloaded tracks (and never your local tracks) and begins the process again.
 
+## Pacing and keeping old tracks
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PLAYLIST_PAUSE_MIN` / `PLAYLIST_PAUSE_MAX` | `30` / `60` | Random pause (s) between playlists in one sync. `PLAYLIST_PAUSE_MAX=0` disables it. |
+| `LASTFM_RETRIES` | `3` | Attempts per LastFM request. |
+| `LASTFM_RETRY_DELAY` | `30` | Base delay (s) between retries; grows linearly with jitter. |
+| `LASTFM_REQUEST_DELAY` | `5` | Delay (s) between repeated LastFM station queries. |
+| `PLAYLIST_PAUSE` | unset | Exact pause (s) between playlists. If set, overrides `PLAYLIST_PAUSE_MIN/MAX`. `0` disables the pause. |
+| `LASTFM_RETRY_DELAYS` | unset | Comma-separated exact waits (s) after each failed LastFM attempt, e.g. `60,120,180`. The last value repeats if there are more attempts. Overrides `LASTFM_RETRY_DELAY`. |
+| `KEEP_OLD_TRACKS` | `false` | If `true`, downloaded files and old playlist entries are not deleted. Tracks leaving a playlist are appended to the archive playlist, and the playlist itself is overwritten with the new tracks. |
+| `OLD_PLAYLIST_NAME` | `recommend-old` | Name of the shared archive playlist. |
+
 # Installation
 1. Download `docker-compose.yml` from this repo
 2. Configure your environment variables:

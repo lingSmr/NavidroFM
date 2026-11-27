@@ -23,6 +23,18 @@ services:
       JAMS_TRACKS: "25"
       TAGS: "tag1,tag2"
       TAGS_TRACKS: "25"
+      # Pacing (seconds)
+      PLAYLIST_PAUSE_MIN: "30"
+      PLAYLIST_PAUSE_MAX: "60"
+      LASTFM_RETRIES: "3"
+      LASTFM_RETRY_DELAY: "30"
+      LASTFM_REQUEST_DELAY: "5"
+      # Exact manual values (optional, override the above):
+      # PLAYLIST_PAUSE: "45"            # fixed pause between playlists
+      # LASTFM_RETRY_DELAYS: "60,120,180"  # exact wait after each failed attempt
+      # Keep old tracks: archive them to a playlist instead of deleting
+      KEEP_OLD_TRACKS: "false"
+      OLD_PLAYLIST_NAME: "recommend-old"
       RUN_ON_STARTUP: "false"
       PUID: 1000
       PGID: 1000
