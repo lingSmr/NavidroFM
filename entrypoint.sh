@@ -36,6 +36,17 @@ if [ "$1" = "sync" ]; then
     exit 0
 fi
 
+# Called by cron every few minutes: re-run only playlists that failed earlier and are due
+if [ "$1" = "retry" ]; then
+    source /app/cron-env.sh
+    if ${PYTHON_PATH} /app/app.py retry-due > /dev/null 2>&1; then
+        start_pot_server
+        ${PYTHON_PATH} /app/app.py retry 2>&1
+        stop_pot_server
+    fi
+    exit 0
+fi
+
 cat > /app/cron-env.sh << EOF
 #!/bin/bash
 export LASTFM_USERNAME="${LASTFM_USERNAME}"
@@ -71,6 +82,11 @@ export LASTFM_RETRY_DELAY="${LASTFM_RETRY_DELAY}"
 export LASTFM_REQUEST_DELAY="${LASTFM_REQUEST_DELAY}"
 export LASTFM_BACKUP_MULTIPLIER="${LASTFM_BACKUP_MULTIPLIER}"
 export PLAYLIST_PAUSE="${PLAYLIST_PAUSE}"
+export RETRY_FAILED="${RETRY_FAILED}"
+export RETRY_DELAY_MIN="${RETRY_DELAY_MIN}"
+export RETRY_DELAY_MAX="${RETRY_DELAY_MAX}"
+export RETRY_MAX_ATTEMPTS="${RETRY_MAX_ATTEMPTS}"
+export RETRY_STATE_FILE="${RETRY_STATE_FILE}"
 export LASTFM_RETRY_DELAYS="${LASTFM_RETRY_DELAYS}"
 export TZ="${TZ}"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
@@ -114,7 +130,11 @@ if [ "$ANY_ENABLED" = "true" ]; then
         fi
     fi
 
-    echo "${SCHEDULE} /app/entrypoint.sh sync >> /var/log/cron.log 2>&1" | crontab -
+    CRON_LINES="${SCHEDULE} /app/entrypoint.sh sync >> /var/log/cron.log 2>&1"
+    if [ "${RETRY_FAILED:-true}" = "true" ]; then
+        CRON_LINES="${CRON_LINES}"$'\n'"${RETRY_CHECK_CRON:-*/10 * * * *} /app/entrypoint.sh retry >> /var/log/cron.log 2>&1"
+    fi
+    echo "${CRON_LINES}" | crontab -
 
     echo "NavidroFM starting."
     echo "Cron job configured successfully"
@@ -163,6 +183,7 @@ echo ""
 if [ "$ANY_ENABLED" = "true" ]; then
     echo "Starting cron daemon..."
     echo "Next sync scheduled for: ${SCHEDULE}"
+    [ "${RETRY_FAILED:-true}" = "true" ] && echo "Failed playlists are retried after ${RETRY_DELAY_MIN:-60}-${RETRY_DELAY_MAX:-120} min"
     echo ""
 
     touch /var/log/cron.log
