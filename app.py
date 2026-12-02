@@ -12,6 +12,7 @@ import fcntl
 import random
 from pathlib import Path
 from typing import List, Dict, Optional
+from urllib.parse import quote
 from ytmusicapi import YTMusic
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -82,6 +83,18 @@ def retry_due() -> bool:
 def log(message: str):
     """Print with immediate flush for real-time logging"""
     print(message, flush=True)
+
+def get_bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value.strip() == '':
+        return default
+    return value.strip().lower() == 'true'
+
+def get_float_env(name: str, default: str) -> float:
+    value = os.getenv(name)
+    if value is None or value.strip() == '':
+        value = default
+    return float(value)
 
 def get_int_env(name: str, default: str) -> int:
     value = os.getenv(name)
@@ -168,12 +181,30 @@ class NavidroFM:
         self.lastfm_backup_multiplier = max(get_int_env('LASTFM_BACKUP_MULTIPLIER', '2'), 1)
         # Set to True once LastFM answers 406/429; all further LastFM requests in this run are skipped
         self.lastfm_rate_limited = False
+        # Station endpoints (tags especially) return HTML instead of JSON without cookies.
+        self.lastfm_cookie = os.getenv('LASTFM_COOKIE', '').strip()    # optional: "name=value; name2=value2"
+        self.lastfm_proxy = os.getenv('LASTFM_PROXY', '').strip()      # optional: http://host:port, LastFM requests only
+        self._lastfm_session = None
+        self._lastfm_warmed = False
+        self._lastfm_html_hint_shown = False
+
+        # Tag playlists via the official LastFM API (tag.getTopTracks): no cookies, no firewall.
+        # TAGS_SOURCE: auto (API if LASTFM_API_KEY is set) | api | station
+        self.lastfm_api_key = os.getenv('LASTFM_API_KEY', '').strip()
+        tags_source = (os.getenv('TAGS_SOURCE', '') or 'auto').strip().lower()
+        self.tags_use_api = tags_source == 'api' or (tags_source == 'auto' and bool(self.lastfm_api_key))
+        if self.tags_use_api and not self.lastfm_api_key:
+            log("Warning: TAGS_SOURCE=api but LASTFM_API_KEY is not set, using the station endpoint instead")
+            self.tags_use_api = False
+        self.tags_api_pool = max(get_int_env('TAGS_API_POOL', '200'), 10)
 
         # Retry only the playlists that failed (e.g. LastFM rate limit), later, instead of the whole sync
-        self.retry_failed = os.getenv('RETRY_FAILED', 'true').lower() == 'true'
+        self.retry_failed = get_bool_env('RETRY_FAILED', True)
         self.retry_delay_min = get_int_env('RETRY_DELAY_MIN', '60')    # minutes
         self.retry_delay_max = max(get_int_env('RETRY_DELAY_MAX', '120'), self.retry_delay_min)
         self.retry_max_attempts = max(get_int_env('RETRY_MAX_ATTEMPTS', '3'), 1)
+        self.retry_backoff = max(get_float_env('RETRY_BACKOFF', '2'), 1.0)   # delay multiplier per failed retry
+        self.retry_delay_cap = get_int_env('RETRY_DELAY_CAP', '480')          # minutes
         # Exact manual values (override the random / backoff behaviour when set)
         pause_fixed = os.getenv('PLAYLIST_PAUSE', '').strip()
         self.playlist_pause_fixed = int(pause_fixed) if pause_fixed else None
@@ -186,7 +217,7 @@ class NavidroFM:
 
         # Keep previous tracks instead of deleting them: old tracks of the
         # playlist go to a shared archive playlist, the playlist itself is overwritten.
-        self.keep_old = os.getenv('KEEP_OLD_TRACKS', 'false').lower() == 'true'
+        self.keep_old = get_bool_env('KEEP_OLD_TRACKS', False)
         self.old_playlist_name = os.getenv('OLD_PLAYLIST_NAME', '').strip() or 'recommend-old'
         if self.keep_old:
             log(f"KEEP_OLD_TRACKS enabled: old tracks are kept and archived to '{self.old_playlist_name}'")
@@ -251,7 +282,8 @@ class NavidroFM:
             self.playlists[key] = {
                 'enabled': True,
                 'tracks': tags_tracks,
-                'url': f'https://www.last.fm/player/station/tag/{tag}',
+                'tag': tag,
+                'url': f'https://www.last.fm/player/station/tag/{quote(tag, safe="+")}',
                 'name': f'This is {display_name}',
                 'dir': self.music_dir / key,
                 'schedule': '0 4 * * 1'
@@ -260,6 +292,8 @@ class NavidroFM:
 
         if self.tag_playlist_keys:
             log(f"Configured {len(self.tag_playlist_keys)} tag playlist(s): {', '.join(self.tag_playlist_keys)}")
+            if self.tags_use_api:
+                log("Tag playlists use the official LastFM API (random sample of each tag's top tracks)")
 
         self.lb_session = requests.Session()
         self.lb_session.headers.update({'User-Agent': LISTENBRAINZ_USER_AGENT})
@@ -456,6 +490,10 @@ class NavidroFM:
             log(f"Error fetching ListenBrainz playlist tracks: {e}")
             return []
         
+    LASTFM_HOME_URL = 'https://www.last.fm/'
+    LASTFM_API_URL = 'https://ws.audioscrobbler.com/2.0/'
+    LASTFM_COOKIE_DOMAIN = '.last.fm'
+
     LASTFM_HEADERS = {
         'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
                       '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -465,14 +503,53 @@ class NavidroFM:
         'Referer': 'https://www.last.fm/',
     }
 
+    def _get_lastfm_session(self) -> requests.Session:
+        """One session per run, so cookies and connections are reused like in a browser"""
+        if self._lastfm_session is None:
+            session = requests.Session()
+            session.headers.update(self.LASTFM_HEADERS)
+            if self.lastfm_proxy:
+                session.proxies = {'http': self.lastfm_proxy, 'https': self.lastfm_proxy}
+            for part in self.lastfm_cookie.split(';'):
+                if '=' in part:
+                    name, value = part.strip().split('=', 1)
+                    session.cookies.set(name.strip(), value.strip(), domain=self.LASTFM_COOKIE_DOMAIN)
+            self._lastfm_session = session
+        return self._lastfm_session
+
+    def _lastfm_warm_up(self, session: requests.Session):
+        """Open the LastFM front page once, so the session gets the cookies the station API expects"""
+        if self._lastfm_warmed:
+            return
+        self._lastfm_warmed = True
+        try:
+            response = session.get(self.LASTFM_HOME_URL, timeout=30, headers={
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none', 'Upgrade-Insecure-Requests': '1',
+                'X-Requested-With': None, 'Referer': None,
+            })
+            if response.status_code in (406, 429) or 'Rate Limited' in response.text[:500]:
+                log(f"  LastFM blocked the front page request (status={response.status_code}): "
+                    f"skipping remaining LastFM requests in this run")
+                self.lastfm_rate_limited = True
+                return
+            names = sorted({c.name for c in session.cookies})
+            log(f"  LastFM warm-up: status={response.status_code}, cookies: {', '.join(names) or 'none'}")
+        except requests.exceptions.RequestException as e:
+            log(f"  LastFM warm-up failed: {e}")
+
     def _get_lastfm_json(self, url: str, retries: Optional[int] = None) -> Optional[Dict]:
         """GET a LastFM station URL, retrying on 5xx / empty / non-JSON responses"""
         if self.lastfm_rate_limited:
             return None
 
         retries = retries or self.lastfm_retries
-        session = requests.Session()
-        session.headers.update(self.LASTFM_HEADERS)
+        session = self._get_lastfm_session()
+        if not self.lastfm_cookie:
+            self._lastfm_warm_up(session)
+            if self.lastfm_rate_limited:
+                return None
 
         for attempt in range(1, retries + 1):
             try:
@@ -490,7 +567,10 @@ class NavidroFM:
                     try:
                         return response.json()
                     except ValueError:
-                        pass  # fall through to the diagnostic log
+                        if not self._lastfm_html_hint_shown and 'html' in response.headers.get('Content-Type', ''):
+                            self._lastfm_html_hint_shown = True
+                            log("  Hint: LastFM returned HTML instead of JSON, it usually wants cookies "
+                                "(set LASTFM_COOKIE) or a different IP (LASTFM_PROXY)")
 
                 log(f"  LastFM attempt {attempt}/{retries}: status={response.status_code}, "
                     f"content-type={response.headers.get('Content-Type')}, "
@@ -569,9 +649,67 @@ class NavidroFM:
         log(f"Collected {len(all_tracks)} tracks ({num_tracks} + backups)")
         return all_tracks
     
+    def uses_lastfm_station(self, playlist_type: str) -> bool:
+        """True if this playlist is fetched from the LastFM station endpoints (the ones behind the firewall)"""
+        if playlist_type not in self.playlists:
+            return False
+        return not (playlist_type in self.tag_playlist_keys and self.tags_use_api)
+
+    def fetch_tag_tracks_api(self, tag: str, num_tracks: int) -> List[Dict]:
+        """Random sample of a tag's top tracks from the official LastFM API"""
+        fetch_count = num_tracks * self.lastfm_backup_multiplier
+        log(f"Fetching top tracks of tag '{tag}' from the LastFM API "
+            f"(pool {self.tags_api_pool}, need {num_tracks}, extras as backup)")
+
+        pool: List[Dict] = []
+        seen = set()
+        per_page = 100
+        pages = (self.tags_api_pool + per_page - 1) // per_page
+
+        for page in range(1, pages + 1):
+            try:
+                response = requests.get(self.LASTFM_API_URL, params={
+                    'method': 'tag.gettoptracks', 'tag': tag, 'api_key': self.lastfm_api_key,
+                    'format': 'json', 'limit': per_page, 'page': page,
+                }, headers={'User-Agent': 'NavidroFM'}, timeout=30)
+                data = response.json()
+            except (requests.exceptions.RequestException, ValueError) as e:
+                log(f"  LastFM API request failed: {e}")
+                break
+
+            if 'error' in data:
+                code = data.get('error')
+                hint = {6: "tag not found", 10: "invalid LASTFM_API_KEY", 29: "API rate limit exceeded"}.get(code, '')
+                log(f"  LastFM API error {code}: {data.get('message', '')} {('(' + hint + ')') if hint else ''}".rstrip())
+                break
+
+            items = data.get('tracks', {}).get('track', [])
+            if isinstance(items, dict):
+                items = [items]
+            if not items:
+                break
+            for item in items:
+                name = item.get('name', '')
+                artist = (item.get('artist') or {}).get('name', '')
+                track_id = f"{artist}:{name}"
+                if name and artist and track_id not in seen:
+                    seen.add(track_id)
+                    pool.append({'name': name, 'artists': [{'name': artist}]})
+            if len(items) < per_page:
+                break
+            if page < pages:
+                time.sleep(1)
+
+        random.shuffle(pool)
+        tracks = pool[:fetch_count]
+        log(f"Collected {len(tracks)} tracks ({num_tracks} + backups) from a pool of {len(pool)}")
+        return tracks
+
     def fetch_tracks_for_playlist(self, playlist_type: str, config: Dict) -> List[Dict]:
         """Fetch tracks for any playlist type"""
         if playlist_type in self.playlists:
+            if playlist_type in self.tag_playlist_keys and self.tags_use_api:
+                return self.fetch_tag_tracks_api(config['tag'], config['tracks'])
             return self.fetch_lastfm_tracks(config['url'], config['tracks'])
         elif playlist_type in self.listenbrainz_playlists:
             playlist_id = self.fetch_listenbrainz_playlist_id(config['playlist_type'])
@@ -1220,7 +1358,8 @@ class NavidroFM:
         if not retry_run:
             attempts = 0
 
-        delay = random.uniform(self.retry_delay_min, self.retry_delay_max) * 60
+        minutes = random.uniform(self.retry_delay_min, self.retry_delay_max) * (self.retry_backoff ** attempts)
+        delay = min(minutes, max(self.retry_delay_cap, self.retry_delay_max)) * 60
         pending[playlist_type] = {
             'attempts': attempts,
             'next_retry': int(time.time() + delay),
@@ -1247,7 +1386,7 @@ class NavidroFM:
                 log(f"{ptype} is no longer enabled, dropping it from the retry queue")
                 self.record_result(ptype, True)
                 continue
-            if self.lastfm_rate_limited and ptype in self.playlists:
+            if self.lastfm_rate_limited and self.uses_lastfm_station(ptype):
                 log(f"Skipping {ptype}: LastFM rate limit hit earlier in this run")
                 self.record_result(ptype, False, retry_run=True, counted=False)
                 continue
@@ -1270,7 +1409,7 @@ class NavidroFM:
             log(f"Playlist {playlist_type} is disabled, skipping")
             return
 
-        if playlist_type in self.playlists and self.lastfm_rate_limited:
+        if self.uses_lastfm_station(playlist_type) and self.lastfm_rate_limited:
             log(f"Skipping {config['name']}: LastFM rate limit hit earlier in this run")
             return False
 
@@ -1285,7 +1424,7 @@ class NavidroFM:
             return False
 
         # Rate limit cut the fetch short and we have fewer tracks than the playlist needs
-        incomplete = (playlist_type in self.playlists and self.lastfm_rate_limited
+        incomplete = (self.uses_lastfm_station(playlist_type) and self.lastfm_rate_limited
                       and len(tracks) < config['tracks'])
         
         playlist_id = self.get_navidrome_playlist_id(config['name'])
@@ -1479,7 +1618,7 @@ def main():
                     enabled.append(ptype)
             ran_any = False
             for ptype in enabled:
-                if syncer.lastfm_rate_limited and ptype in syncer.playlists:
+                if syncer.lastfm_rate_limited and syncer.uses_lastfm_station(ptype):
                     log(f"Skipping {ptype}: LastFM rate limit hit earlier in this run")
                     syncer.record_result(ptype, False)
                     continue
