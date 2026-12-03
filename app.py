@@ -294,6 +294,8 @@ class NavidroFM:
             log(f"Configured {len(self.tag_playlist_keys)} tag playlist(s): {', '.join(self.tag_playlist_keys)}")
             if self.tags_use_api:
                 log("Tag playlists use the official LastFM API (random sample of each tag's top tracks)")
+            else:
+                log("Tag playlists use the LastFM station endpoint (set LASTFM_API_KEY to use the official API instead)")
 
         self.lb_session = requests.Session()
         self.lb_session.headers.update({'User-Agent': LISTENBRAINZ_USER_AGENT})
